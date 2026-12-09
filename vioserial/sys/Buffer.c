@@ -80,6 +80,7 @@ DmaWriteCallback(PVIRTIO_DMA_TRANSACTION_PARAMS params)
     PVIOSERIAL_PORT Port = params->param1;
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
     PWRITE_BUFFER_ENTRY Entry = params->param2;
+    WDFREQUEST cancelledRequest = NULL;
     struct virtqueue *vq = GetOutQueue(Port);
     struct VirtIOBufferDescriptor sg[QUEUE_DESCRIPTORS];
     int prepared = 0, ret;
@@ -103,6 +104,18 @@ DmaWriteCallback(PVIRTIO_DMA_TRANSACTION_PARAMS params)
         prepared = virtqueue_kick_prepare(vq);
         PushEntryList(&Port->WriteBuffersList, &Entry->ListEntry);
         Entry->dmaTransaction = params->transaction;
+
+        // The data has been copied to the buffer of the DMA transaction, which
+        // stays with the entry until the device returns it. The request itself
+        // does not own anything the device uses, so let it be cancelled; the host
+        // may never return the buffer.
+        status = WdfRequestMarkCancelableEx(Entry->Request, VIOSerialPortWriteRequestCancel);
+        if (!NT_SUCCESS(status))
+        {
+            // complete the request only, the entry is freed on packet completion
+            cancelledRequest = Entry->Request;
+            Entry->Request = NULL;
+        }
     }
     else
     {
@@ -118,6 +131,16 @@ DmaWriteCallback(PVIRTIO_DMA_TRANSACTION_PARAMS params)
     {
         // notify can run without the lock held
         virtqueue_notify(vq);
+    }
+
+    if (cancelledRequest != NULL)
+    {
+        TraceEvents(TRACE_LEVEL_INFORMATION,
+                    DBG_WRITE,
+                    "Request %p was cancelled before it was queued: %x\n",
+                    cancelledRequest,
+                    status);
+        WdfRequestCompleteWithInformation(cancelledRequest, status, 0L);
     }
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_WRITE, "<-- %s ok\n", __FUNCTION__);
@@ -233,6 +256,17 @@ BOOLEAN VIOSerialReclaimConsumedBuffers(IN PVIOSERIAL_PORT Port)
 
                 if (buffer == entry)
                 {
+                    if (entry->Request != NULL)
+                    {
+                        request = entry->Request;
+                        if (WdfRequestUnmarkCancelable(request) == STATUS_CANCELLED)
+                        {
+                            // VIOSerialPortWriteRequestCancel completes it
+                            TraceEvents(TRACE_LEVEL_INFORMATION, DBG_QUEUEING, "Request %p was cancelled.\n", request);
+                            entry->Request = NULL;
+                        }
+                    }
+
                     // remove from WriteBuffersList
                     iter->Next = entry->ListEntry.Next;
 

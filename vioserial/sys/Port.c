@@ -1164,13 +1164,22 @@ VOID VIOSerialPortReadIoStop(IN WDFQUEUE Queue, IN WDFREQUEST Request, IN ULONG 
     WdfSpinLockRelease(pport->InBufLock);
 }
 
-static BOOLEAN VIOSerialDetachRequest(IN WDFQUEUE Queue, IN WDFREQUEST Request)
+// If the request is in the WriteBuffersList list, unmark it cancelable and
+// detach it from its entry, and return TRUE with the result of
+// WdfRequestUnmarkCancelable in UnmarkStatus; otherwise return FALSE and
+// leave the request alone. The lookup and the unmark are done in one
+// OutVqLock hold: VIOSerialPortWriteRequestCancel completes the request
+// whether or not it finds it in the list, but only after it has taken
+// OutVqLock, so it cannot complete the request between the two.
+static BOOLEAN VIOSerialDetachRequest(IN WDFQUEUE Queue, IN WDFREQUEST Request, OUT NTSTATUS *UnmarkStatus)
 {
     PSINGLE_LIST_ENTRY iter = NULL;
     PRAWPDO_VIOSERIAL_PORT pdoData = RawPdoSerialPortGetData(WdfIoQueueGetDevice(Queue));
     PVIOSERIAL_PORT pport = pdoData->port;
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_WRITE, "--> %s\n", __FUNCTION__);
+
+    *UnmarkStatus = STATUS_NOT_FOUND;
 
     WdfSpinLockAcquire(pport->OutVqLock);
     iter = &pport->WriteBuffersList;
@@ -1179,6 +1188,9 @@ static BOOLEAN VIOSerialDetachRequest(IN WDFQUEUE Queue, IN WDFREQUEST Request)
         PWRITE_BUFFER_ENTRY entry = CONTAINING_RECORD(iter, WRITE_BUFFER_ENTRY, ListEntry);
         if (entry->Request == Request)
         {
+            // Requests in the WriteBuffersList list are always cancelable
+            // (see DmaWriteCallback).
+            *UnmarkStatus = WdfRequestUnmarkCancelable(Request);
             entry->Request = NULL;
             break;
         }
@@ -1193,67 +1205,57 @@ static BOOLEAN VIOSerialDetachRequest(IN WDFQUEUE Queue, IN WDFREQUEST Request)
 
 VOID VIOSerialPortWriteIoStop(IN WDFQUEUE Queue, IN WDFREQUEST Request, IN ULONG ActionFlags)
 {
-    PRAWPDO_VIOSERIAL_PORT pdoData = RawPdoSerialPortGetData(WdfIoQueueGetDevice(Queue));
-    PVIOSERIAL_PORT pport = pdoData->port;
+    NTSTATUS status;
 
     TraceEvents(TRACE_LEVEL_ERROR, DBG_WRITE, "--> %s\n", __FUNCTION__);
 
-    if (ActionFlags & WdfRequestStopRequestCancelable)
+    // If the request cannot be found in the WriteBuffersList list, someone
+    // else owns it. Either the DPC processing or the cancel routine took it
+    // off the list, or DmaWriteCallback failed to post it or to mark it
+    // cancelable, and the request gets completed in a moment. Or
+    // DmaWriteCallback has not run yet (its EvtProgramDma is deferred), and the
+    // request gets completed only after the device returns its buffer or the
+    // request is cancelled. Either way, there is no need to acknowledge it
+    // here (the framework will wait for the completion).
+    //
+    // If the request is still in the list, VIOSerialDetachRequest unmarks it
+    // cancelable and detaches it in one OutVqLock hold, so that neither the
+    // DPC processing nor the cancel routine completes it behind our back. Do
+    // not rely on WdfRequestStopRequestCancelable, it may be clear when the
+    // cancellation is already in progress.
+    if (!VIOSerialDetachRequest(Queue, Request, &status))
     {
-        NTSTATUS status = WdfRequestUnmarkCancelable(Request);
-        __analysis_assume(status != STATUS_NOT_SUPPORTED);
-        if (status == STATUS_CANCELLED)
-        {
-            WdfRequestStopAcknowledge(Request, FALSE);
-            goto end_io_stop;
-        }
+        TraceEvents(TRACE_LEVEL_WARNING,
+                    DBG_WRITE,
+                    "Request 0x%p not found in the WriteBuffersList list, let the framework wait for its "
+                    "completion\n",
+                    Request);
+        goto end_io_stop;
+    }
+
+    __analysis_assume(status != STATUS_NOT_SUPPORTED);
+    if (status == STATUS_CANCELLED)
+    {
+        // VIOSerialPortWriteRequestCancel completes the request in a moment.
+        // Do not acknowledge it, so that the framework waits for the completion
+        // and D0Exit does not free the WriteBuffersList list under the cancel
+        // routine.
+        TraceEvents(TRACE_LEVEL_WARNING, DBG_WRITE, "Request 0x%p is being cancelled\n", Request);
+        goto end_io_stop;
     }
 
     if (ActionFlags & WdfRequestStopActionSuspend)
     {
-        PSINGLE_LIST_ENTRY iter;
-
-        // If the request cannot be found in the WriteBuffersList list,
-        // it was removed from it during DPC processing and gets completed
-        // in a moment, thus, there is no need to acknowledge it here (the framework
-        // will wait for the completion).
-        //
-        // If the request is still in the list, §et us requeue it for next
-        // power up.
-        if (VIOSerialDetachRequest(Queue, Request))
-        {
-            TraceEvents(TRACE_LEVEL_WARNING,
-                        DBG_WRITE,
-                        "Request 0x%p found in the WriteBuffersList list, requeuing\n",
-                        Request);
-            WdfRequestStopAcknowledge(Request, TRUE);
-        }
-        else
-        {
-            TraceEvents(TRACE_LEVEL_WARNING,
-                        DBG_WRITE,
-                        "Request 0x%p not found in the WriteBuffersList list, let the framework wait for its "
-                        "completion\n",
-                        Request);
-        }
+        // Let us requeue the request for next power up.
+        TraceEvents(TRACE_LEVEL_WARNING,
+                    DBG_WRITE,
+                    "Request 0x%p found in the WriteBuffersList list, requeuing\n",
+                    Request);
+        WdfRequestStopAcknowledge(Request, TRUE);
     }
     else if (ActionFlags & WdfRequestStopActionPurge)
     {
-        PSINGLE_LIST_ENTRY iter;
-
-        WdfSpinLockAcquire(pport->OutVqLock);
-        iter = &pport->WriteBuffersList;
-        while ((iter = iter->Next) != NULL)
-        {
-            PWRITE_BUFFER_ENTRY entry = CONTAINING_RECORD(iter, WRITE_BUFFER_ENTRY, ListEntry);
-            if (entry->Request == Request)
-            {
-                entry->Request = NULL;
-                break;
-            }
-        }
         WdfRequestComplete(Request, STATUS_OBJECT_NO_LONGER_EXISTS);
-        WdfSpinLockRelease(pport->OutVqLock);
     }
     else
     {
