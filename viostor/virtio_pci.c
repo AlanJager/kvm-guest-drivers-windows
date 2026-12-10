@@ -239,8 +239,13 @@ static u16 vdev_get_msix_vector(void *context, int queue)
         /*
          * on-device-config-change interrupt
          * If adaptExt->msix_has_config_vector is false, shared with a queue.
+         * Without MSI-X there is no vector to assign: config changes are
+         * reported through INTx and the ISR status register.
          */
-        vector = VIRTIO_BLK_MSIX_CONFIG_VECTOR;
+        if (adaptExt->msix_enabled)
+        {
+            vector = VIRTIO_BLK_MSIX_CONFIG_VECTOR;
+        }
     }
 
     return vector;
