@@ -463,6 +463,9 @@ VioScsiFindAdapter(IN PVOID DeviceExtension,
     /* Set num_cpus and max_cpus to some sane values, to keep "Static Driver Verification" happy */
     num_cpus = max(1, num_cpus);
     max_cpus = max(1, max_cpus);
+    /* The vq and processing_srbs arrays have room for one request queue per CPU for up to MAX_CPU CPUs */
+    num_cpus = min(num_cpus, MAX_CPU);
+    max_cpus = min(max_cpus, MAX_CPU);
 
     adaptExt->num_queues = adaptExt->scsi_config.num_queues;
     if (adaptExt->dump_mode || !adaptExt->msix_enabled)
@@ -697,7 +700,8 @@ VioScsiHwInitialize(IN PVOID DeviceExtension)
     RhelDbgPrint(TRACE_LEVEL_INFORMATION, " Queues %d msix_vectors %d\n", adaptExt->num_queues, adaptExt->msix_vectors);
     if (adaptExt->num_queues > 1 && ((adaptExt->num_queues + 3) > adaptExt->msix_vectors))
     {
-        adaptExt->num_queues = (USHORT)adaptExt->msix_vectors;
+        /* Never increase num_queues, it is limited by the device and by the number of CPUs */
+        adaptExt->num_queues = min(adaptExt->num_queues, adaptExt->msix_vectors);
     }
 
     if (!adaptExt->dump_mode && adaptExt->msix_vectors > 0)
